@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         网易云已授权音频批量下载器
 // @namespace    codex.local/authorized-audio
-// @version      2.1.0
+// @version      2.1.1
 // @description  勾选歌单歌曲，逐首播放并下载本次播放产生的 HTTP(S) 音频流。仅用于已获授权内容。
 // @author       Codex
 // @match        https://music.163.com/*
@@ -444,7 +444,7 @@
     toolbar.id = 'ncm-adl-toolbar-v2';
     toolbar.innerHTML = `
       <div class="ncm-adl-header">
-        <div class="ncm-adl-title">已授权音频下载器 2.1.0（精确模式）</div>
+        <div class="ncm-adl-title">已授权音频下载器 2.1.1（精确模式）</div>
         <div class="ncm-adl-win-btns">
           <button type="button" class="ncm-adl-win-btn ncm-adl-collapse-v2" title="折叠/展开">−</button>
           <button type="button" class="ncm-adl-win-btn ncm-adl-hide-v2" title="隐藏面板（可在油猴菜单重新打开）">×</button>
@@ -1156,7 +1156,10 @@
           }
           if (status >= 200 && status < 300) {
             const ct = contentTypeFromHeaders(response.responseHeaders);
-            if (ct.startsWith('audio/') || isKnownNonAudioContentType(ct)) {
+            if (
+              isKnownNonAudioContentType(ct) ||
+              (ct.startsWith('audio/') && rest.responseType !== 'arraybuffer')
+            ) {
               finish(resolve, response);
               abortSafely();
             }
@@ -1205,6 +1208,30 @@
       if (headStatus >= 200 && headStatus < 300) {
         const headType = contentTypeFromHeaders(headResponse.responseHeaders);
         if (headType.startsWith('audio/')) {
+          try {
+            const rangeResponse = await probeRequest({
+              method: 'GET',
+              url: candidate.url,
+              headers: { Range: 'bytes=0-63' },
+              responseType: 'arraybuffer',
+              timeout: probeTimeout,
+              maxBytes: CONFIG.probeMaxBytes,
+            });
+            const rangeStatus = Number(rangeResponse.status || 0);
+            if (rangeStatus >= 200 && rangeStatus < 300) {
+              const signature = detectAudioSignature(rangeResponse.response);
+              if (signature) {
+                return {
+                  ...candidate,
+                  contentType: signature.contentType,
+                  extension: signature.extension,
+                  proof: `HEAD ${headType} + ${signature.proof}`,
+                };
+              }
+            }
+          } catch {
+            // 忽略字节探测异常，回退使用 HEAD Content-Type。
+          }
           return {
             ...candidate,
             contentType: headType,
@@ -1231,6 +1258,19 @@
       if (rangeStatus < 200 || rangeStatus >= 300) return null;
 
       const rangeType = contentTypeFromHeaders(rangeResponse.responseHeaders);
+      if (isKnownNonAudioContentType(rangeType)) return null;
+
+      const signature = detectAudioSignature(rangeResponse.response);
+      if (signature) {
+        return {
+          ...candidate,
+          contentType: signature.contentType,
+          extension: signature.extension,
+          proof: rangeType
+            ? `Range ${rangeType} + ${signature.proof}`
+            : signature.proof,
+        };
+      }
       if (rangeType.startsWith('audio/')) {
         return {
           ...candidate,
@@ -1239,11 +1279,7 @@
           proof: `Range Content-Type: ${rangeType}`,
         };
       }
-      if (isKnownNonAudioContentType(rangeType)) return null;
-
-      const signature = detectAudioSignature(rangeResponse.response);
-      if (!signature) return null;
-      return { ...candidate, ...signature };
+      return null;
     } catch {
       return null;
     }
@@ -1372,6 +1408,22 @@
     return cleaned;
   }
 
+  function triggerBlobDownload(blob, filename) {
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.rel = 'noopener';
+    anchor.addEventListener('click', (event) => {
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+    });
+    // 不要挂载到 document.body，避免被网易云顶层委托路由拦截成 #blob:... 跳转 404。
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    return objectUrl;
+  }
+
   function downloadViaBlob(url, filename, onProgress) {
     return new Promise((resolve, reject) => {
       GM_xmlhttpRequest({
@@ -1409,15 +1461,7 @@
             return;
           }
 
-          const objectUrl = URL.createObjectURL(blob);
-          const anchor = document.createElement('a');
-          anchor.href = objectUrl;
-          anchor.download = filename;
-          anchor.style.display = 'none';
-          document.body.appendChild(anchor);
-          anchor.click();
-          anchor.remove();
-          setTimeout(() => URL.revokeObjectURL(objectUrl), 15_000);
+          triggerBlobDownload(blob, filename);
           resolve();
         },
         onerror: () => reject(new Error('Blob 下载网络错误')),
@@ -1451,10 +1495,10 @@
       };
 
       try {
+        // 不传 Referer 等受限请求头，避免 Chrome Browser API 拒绝 GM_download。
         handle = GM_download({
           url,
           name: filename,
-          headers: getRequestHeaders(),
           timeout: CONFIG.downloadTimeoutMs,
           saveAs: false,
           conflictAction: 'uniquify',
@@ -1471,7 +1515,9 @@
             if (!isAbortOrTimeout) {
               settled = true;
               clearTimeout(watchdog);
-              warn(`${code || 'unknown'}：改用 Blob 下载`, filename);
+              const detail =
+                [code, error?.details].filter(Boolean).join(' / ') || 'unknown';
+              warn(`${detail}：改用 Blob 下载`, filename);
               setStatus(`GM_download 受限，改用 Blob 下载：${filename}`);
               downloadViaBlob(url, filename, onProgress).then(resolve, reject);
               return;
@@ -1657,7 +1703,7 @@
       initDomUi();
     }
 
-    log('2.1.0 精确模式已加载：document-start Hook、歌曲 ID、Content-Type 与音频文件头验证。');
+    log('2.1.1 精确模式已加载：document-start Hook、歌曲 ID、Content-Type 与音频文件头验证。');
   }
 
   if (typeof globalThis.__NCM_ADL_TEST_HOOK__ === 'function') {
@@ -1674,6 +1720,8 @@
       sanitizeFilename,
       installHookInPage,
       getTrack,
+      triggerBlobDownload,
+      downloadStream,
     });
     return;
   }

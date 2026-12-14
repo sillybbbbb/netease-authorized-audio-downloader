@@ -52,4 +52,4 @@ node --check netease-authorized-audio-downloader.user.js
 node --test tests/unit.test.mjs
 ```
 
-当前版本：`2.1.0`
+当前版本：`2.1.1`

@@ -10,7 +10,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const scriptPath = path.join(repoRoot, 'netease-authorized-audio-downloader.user.js');
 const scriptSource = fs.readFileSync(scriptPath, 'utf8');
 
-function loadUserscriptExports() {
+function loadUserscriptExports(overrides = {}) {
   let captured = null;
   const noop = () => {};
   const win = {
@@ -56,6 +56,7 @@ function loadUserscriptExports() {
     GM_download: noop,
     GM_registerMenuCommand: noop,
     GM_xmlhttpRequest: noop,
+    ...overrides,
     __NCM_ADL_TEST_HOOK__: (exportsObj) => {
       captured = exportsObj;
     },
@@ -70,8 +71,8 @@ function loadUserscriptExports() {
 const api = loadUserscriptExports();
 const plain = (val) => (val && typeof val === 'object' ? { ...val } : val);
 
-test('userscript metadata header includes 2.1.0, auto-update URLs, and document-start', () => {
-  assert.match(scriptSource, /^\/\/ @version\s+2\.1\.0$/m);
+test('userscript metadata header includes 2.1.1, auto-update URLs, and document-start', () => {
+  assert.match(scriptSource, /^\/\/ @version\s+2\.1\.1$/m);
   assert.match(scriptSource, /^\/\/ @run-at\s+document-start$/m);
   assert.match(scriptSource, /^\/\/ @noframes$/m);
   assert.match(
@@ -482,4 +483,137 @@ test('getTrack resolves playlist, album, and artist page rows accurately', () =>
     title: '江南',
     artist: '林俊杰',
   });
+});
+
+test('triggerBlobDownload clicks a detached anchor and stops click propagation without touching document.body', () => {
+  let appendedToBody = false;
+  let clicked = false;
+  let stopped = false;
+  let stoppedImmediate = false;
+  const clickListeners = [];
+  const createdAnchor = {
+    href: '',
+    download: '',
+    rel: '',
+    addEventListener(type, fn) {
+      if (type === 'click') clickListeners.push(fn);
+    },
+    click() {
+      clicked = true;
+      const evt = {
+        stopPropagation() {
+          stopped = true;
+        },
+        stopImmediatePropagation() {
+          stoppedImmediate = true;
+        },
+      };
+      clickListeners.forEach((fn) => fn(evt));
+    },
+  };
+
+  const revoked = [];
+  const customApi = loadUserscriptExports({
+    document: {
+      readyState: 'complete',
+      documentElement: { dataset: {} },
+      body: {
+        appendChild() {
+          appendedToBody = true;
+        },
+      },
+      createElement(tag) {
+        assert.equal(tag, 'a');
+        return createdAnchor;
+      },
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: () => null,
+    },
+    URL: class MockURL extends URL {
+      static createObjectURL() {
+        return 'blob:https://music.163.com/test-id';
+      }
+      static revokeObjectURL(u) {
+        revoked.push(u);
+      }
+    },
+    setTimeout: (fn) => {
+      fn();
+      return 1;
+    },
+  });
+
+  const objectUrl = customApi.triggerBlobDownload({ size: 123 }, '苏娆 - 这世界.m4a');
+  assert.equal(objectUrl, 'blob:https://music.163.com/test-id');
+  assert.equal(appendedToBody, false);
+  assert.equal(clicked, true);
+  assert.equal(stopped, true);
+  assert.equal(stoppedImmediate, true);
+  assert.equal(createdAnchor.href, 'blob:https://music.163.com/test-id');
+  assert.equal(createdAnchor.download, '苏娆 - 这世界.m4a');
+  assert.equal(createdAnchor.rel, 'noopener');
+  assert.deepEqual(revoked, ['blob:https://music.163.com/test-id']);
+});
+
+test('downloadStream calls GM_download without restricted headers and falls back cleanly on error', async () => {
+  const gmDownloadCalls = [];
+  const customApi = loadUserscriptExports({
+    GM_download(opts) {
+      gmDownloadCalls.push(opts);
+      opts.onload();
+      return { abort() {} };
+    },
+  });
+
+  await customApi.downloadStream('https://m10.music.126.net/test.m4a', '苏娆 - 这世界.m4a');
+  assert.equal(gmDownloadCalls.length, 1);
+  assert.equal('headers' in gmDownloadCalls[0], false);
+  assert.equal(gmDownloadCalls[0].name, '苏娆 - 这世界.m4a');
+
+  // Verify fallback to Blob download when GM_download fails with non-abort/timeout error
+  const xhrCalls = [];
+  let detachedClick = false;
+  const fallbackApi = loadUserscriptExports({
+    document: {
+      readyState: 'complete',
+      documentElement: { dataset: {} },
+      createElement() {
+        return {
+          addEventListener() {},
+          click() {
+            detachedClick = true;
+          },
+        };
+      },
+      addEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      getElementById: () => null,
+    },
+    URL: class MockURL extends URL {
+      static createObjectURL() {
+        return 'blob:https://music.163.com/fallback-id';
+      }
+      static revokeObjectURL() {}
+    },
+    setTimeout: () => 1,
+    GM_download(opts) {
+      opts.onerror({ error: '', details: 'forbidden' });
+      return { abort() {} };
+    },
+    GM_xmlhttpRequest(opts) {
+      xhrCalls.push(opts);
+      opts.onload({
+        status: 200,
+        response: { size: 42, type: 'audio/mp4' },
+        responseHeaders: 'content-type: audio/mp4\r\n',
+      });
+    },
+  });
+
+  await fallbackApi.downloadStream('https://m10.music.126.net/test.m4a', '苏娆 - 这世界.m4a');
+  assert.equal(xhrCalls.length, 1);
+  assert.equal(detachedClick, true);
 });
